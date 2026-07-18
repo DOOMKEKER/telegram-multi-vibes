@@ -697,7 +697,6 @@ async function editRich(
   chat_id: string,
   message_id: number,
   markdown: string,
-  replyMarkup?: InlineKeyboard,
 ): Promise<boolean> {
   if (!AGENT_RICH) return false
   try {
@@ -705,7 +704,6 @@ async function editRich(
       chat_id,
       message_id,
       rich_message: { markdown },
-      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     })
     return true
   } catch (e) {
@@ -719,13 +717,11 @@ async function sendAgentReply(
   threadId: number | undefined,
   text: string,
   replyTo: number | undefined,
-  replyMarkup?: InlineKeyboard,
 ): Promise<void> {
   const tid = effectiveSendThreadId(threadId)
   const baseOpts = {
     ...(replyTo != null ? { reply_parameters: { message_id: replyTo } } : {}),
     ...(tid != null ? { message_thread_id: tid } : {}),
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   }
   // Native rich message first (flagged); falls through to MarkdownV2/plain.
   if (await sendRich(chat_id, tid, text, baseOpts)) return
@@ -747,7 +743,6 @@ async function sendAgentReply(
       .sendMessage(chat_id, chunks[i], {
         ...(i === 0 && replyTo != null ? { reply_parameters: { message_id: replyTo } } : {}),
         ...(tid != null ? { message_thread_id: tid } : {}),
-        ...(i === 0 && replyMarkup ? { reply_markup: replyMarkup } : {}),
       })
       .catch(e => process.stderr.write(`telegram daemon: agent reply send failed: ${e}\n`))
   }
@@ -767,7 +762,6 @@ type StreamAgentReplyOptions = {
   developerInstruction?: string
   displayPrefix?: string
   parseScheduleControl?: boolean
-  showClearButton?: boolean
 }
 
 function parseAgentReplyMetadata(
@@ -817,7 +811,6 @@ async function streamAgentReply(
     developerInstruction,
     displayPrefix = '',
     parseScheduleControl = true,
-    showClearButton = false,
   } = options
   const tid = effectiveSendThreadId(threadId)
   const baseOpts = {
@@ -953,16 +946,13 @@ async function streamAgentReply(
     ...(parsedFinal.scheduleControl ? { scheduleControl: parsedFinal.scheduleControl } : {}),
     ...(parsedFinal.scheduleError ? { scheduleError: parsedFinal.scheduleError } : {}),
   }
-  const finalKeyboard = showClearButton ? clearContextKeyboard() : undefined
-  const finalMarkup = finalKeyboard ? { reply_markup: finalKeyboard } : {}
-
   // Native rich final (flagged). When a live placeholder exists, edit that same
   // message instead of sending a separate rich message and deleting the status
   // message. Deleting the placeholder makes Telegram show a disappearing/deleted
   // "thinking" message in some clients.
   if (mid != null) {
-    if (await editRich(chat_id, mid, body, finalKeyboard)) return rendered
-  } else if (await sendRich(chat_id, tid, body, { ...baseOpts, ...finalMarkup })) {
+    if (await editRich(chat_id, mid, body)) return rendered
+  } else if (await sendRich(chat_id, tid, body, baseOpts)) {
     return rendered
   }
 
@@ -971,15 +961,15 @@ async function streamAgentReply(
   const md = tgMarkdown(body)
   if (md != null && md.length <= MAX_CHUNK_LIMIT) {
     const ok = mid != null
-      ? await bot.api.editMessageText(chat_id, mid, md, { parse_mode: 'MarkdownV2', ...finalMarkup }).then(() => true).catch(() => false)
-      : await bot.api.sendMessage(chat_id, md, { ...baseOpts, parse_mode: 'MarkdownV2', ...finalMarkup }).then(() => true).catch(() => false)
+      ? await bot.api.editMessageText(chat_id, mid, md, { parse_mode: 'MarkdownV2' }).then(() => true).catch(() => false)
+      : await bot.api.sendMessage(chat_id, md, { ...baseOpts, parse_mode: 'MarkdownV2' }).then(() => true).catch(() => false)
     if (ok) return rendered
   }
   const chunks = chunk(body, limit, mode)
   if (mid != null) {
-    await bot.api.editMessageText(chat_id, mid, chunks[0], finalMarkup).catch(() => {})
+    await bot.api.editMessageText(chat_id, mid, chunks[0]).catch(() => {})
   } else {
-    await bot.api.sendMessage(chat_id, chunks[0], { ...baseOpts, ...finalMarkup }).catch(() => {})
+    await bot.api.sendMessage(chat_id, chunks[0], baseOpts).catch(() => {})
   }
   for (let i = 1; i < chunks.length; i++) {
     await bot.api
@@ -1784,7 +1774,6 @@ async function executeRecoverableTurn(
           topicSourceText: turn.titleSource,
           developerInstruction: scheduleInstruction,
           parseScheduleControl: !!scheduleInstruction,
-          showClearButton: true,
           ...(recovered ? { displayPrefix: '♻️ ' } : {}),
         },
       )
@@ -1811,13 +1800,7 @@ async function executeRecoverableTurn(
         true,
       )
       const reply = parsed.text || '(empty)'
-      await sendAgentReply(
-        turn.chatId,
-        turn.threadId,
-        reply,
-        turn.replyTo,
-        clearContextKeyboard(),
-      )
+      await sendAgentReply(turn.chatId, turn.threadId, reply, turn.replyTo)
       if (batch) await maybeRenameTopic(batch, reply, parsed.topicTitle)
       await handleScheduleControl(
         turn.chatId,
@@ -1833,7 +1816,6 @@ async function executeRecoverableTurn(
         turn.threadId,
         `⚠️ agent error: ${err instanceof Error ? err.message : String(err)}`,
         turn.replyTo,
-        clearContextKeyboard(),
       )
     }
   } finally {
@@ -2048,10 +2030,6 @@ function dmCommandGate(ctx: Context): { access: Access; senderId: string } | nul
   return { access: loadAccess(), senderId: String(from.id) }
 }
 
-function clearContextKeyboard(): InlineKeyboard {
-  return new InlineKeyboard().text('🧹 Clear', 'context:clear')
-}
-
 function confirmClearContextKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
     .text('✅ Очистить', 'context:confirm')
@@ -2227,7 +2205,7 @@ bot.on('callback_query:data', async ctx => {
       return
     }
     if (action === 'cancel') {
-      await ctx.editMessageReplyMarkup({ reply_markup: clearContextKeyboard() }).catch(() => {})
+      await ctx.editMessageReplyMarkup().catch(() => {})
       await ctx.answerCallbackQuery({ text: 'Отменено' }).catch(() => {})
       return
     }

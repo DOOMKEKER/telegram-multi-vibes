@@ -106,10 +106,10 @@ launchctl unload ~/Library/LaunchAgents/com.<you>.telegram-daemon.plist
   notice and resumes them in the same agent sessions. Recovery is capped at
   three consecutive restarts, and the continuation prompt tells the agent to
   inspect current state before repeating any external side effect.
-- **`🧹 Clear`** under a completed reply (or **`/clear`**) asks for confirmation,
-  then replaces only that topic's agent session. It stops active and queued turns
-  so old prompts cannot leak into the fresh context. The `/cd` working directory,
-  other topics, and scheduled tasks are preserved.
+- **`/clear`** asks for confirmation, then replaces only that topic's agent
+  session. It stops active and queued turns so old prompts cannot leak into the
+  fresh context. The `/cd` working directory, other topics, and scheduled tasks
+  are preserved.
 - Ask naturally: **"проверяй сервер каждый день утром"** or **"выполни это
   24 июля в 21:00"**. The agent turns the request into a persistent schedule and
   the daemon shows the exact resolved time with Confirm/Cancel buttons.
