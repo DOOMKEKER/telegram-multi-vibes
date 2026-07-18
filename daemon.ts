@@ -36,10 +36,38 @@ import { join } from 'path'
 import { randomBytes } from 'crypto'
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from 'grammy'
 import type { ReactionTypeEmoji } from 'grammy/types'
-import { initAgentRunner, runAgentTurn, killAllAgents, setTopicCwd, getTopicCwd, stopTopic } from './agent-runner'
+import {
+  initAgentRunner,
+  runAgentTurn,
+  killAllAgents,
+  setTopicCwd,
+  getTopicCwd,
+  hasTopicSession,
+  stopTopic,
+  removeTopicSession,
+} from './agent-runner'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import telegramify from 'telegramify-markdown'
+import {
+  inferFallbackTopicTitle,
+  parseTopicTitleReply,
+  splitTopicTitle,
+  topicIconKey,
+} from './topic-title'
+import {
+  Scheduler,
+  describeSchedule,
+  type ScheduleProposal,
+  type ScheduleRun,
+  type ScheduleTask,
+} from './scheduler'
+import {
+  buildScheduleDeveloperInstruction,
+  parseScheduleReply,
+  type ScheduleControl,
+} from './scheduler-control'
+import { TurnRecoveryStore, type RecoverableTurn } from './turn-recovery'
 const execFileP = promisify(execFile)
 
 // ---- Paths & env -----------------------------------------------------------
@@ -51,8 +79,10 @@ const ENV_FILE = join(STATE_DIR, '.env')
 const INBOX_DIR = join(STATE_DIR, 'inbox')
 const SOCKET_PATH = join(STATE_DIR, 'daemon.sock')
 const PID_FILE = join(STATE_DIR, 'daemon.pid')
+const ACTIVE_TURNS_FILE = join(STATE_DIR, 'active-turns.json')
 
 mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+const turnRecovery = new TurnRecoveryStore(ACTIVE_TURNS_FILE)
 
 // Load ~/.claude/channels/telegram/.env into process.env. Real env wins.
 try {
@@ -121,6 +151,15 @@ function envMs(name: string, fallback: number): number {
 const AGENT_BATCH_MS = envMs('TELEGRAM_AGENT_BATCH_MS', 1500)
 const AGENT_FILE_BATCH_MS = envMs('TELEGRAM_AGENT_FILE_BATCH_MS', 6000)
 const AGENT_INBOX_DIR = process.env.TELEGRAM_AGENT_INBOX_DIR
+const AGENT_AUTO_TITLE = process.env.TELEGRAM_AGENT_AUTO_TITLE !== '0'
+const AGENT_AUTO_TITLE_MAX = Math.max(16, Math.min(Number(process.env.TELEGRAM_AGENT_AUTO_TITLE_MAX) || 64, 128))
+const SCHEDULER_ENABLED = MULTI_SESSION && process.env.TELEGRAM_SCHEDULER !== '0'
+const SCHEDULER_DB = process.env.TELEGRAM_SCHEDULER_DB ?? join(STATE_DIR, 'schedules.sqlite')
+const SCHEDULER_TIMEZONE = process.env.TELEGRAM_SCHEDULER_TIMEZONE ?? 'Europe/Moscow'
+const SCHEDULER_MORNING = /^([01]\d|2[0-3]):[0-5]\d$/.test(process.env.TELEGRAM_SCHEDULER_MORNING ?? '')
+  ? process.env.TELEGRAM_SCHEDULER_MORNING!
+  : '09:00'
+let scheduler: Scheduler | undefined
 if (MULTI_SESSION) {
   initAgentRunner({
     stateDir: STATE_DIR,
@@ -201,9 +240,11 @@ for (let i = 0; i < 50 && (await socketAlive()); i++) {
 }
 
 let shuttingDown = false
+let gracefulShutdownStarted = false
 
 function shutdown(code: number): never {
   shuttingDown = true
+  try { scheduler?.stop() } catch {}
   try { killAllAgents() } catch {}
   try { ipcServer.close() } catch {}
   try { unlinkSync(SOCKET_PATH) } catch {}
@@ -215,11 +256,48 @@ function shutdown(code: number): never {
   process.exit(code)
 }
 
+async function notifyActiveChatsBeforeRestart(skipTopic?: string): Promise<void> {
+  if (!MULTI_SESSION) return
+  const topics = new Map<string, { chatId: string; threadId?: number }>()
+  for (const turn of turnRecovery.list()) {
+    const key = `${turn.chatId}:${turn.threadId ?? ''}`
+    if (key === skipTopic || topics.has(key)) continue
+    topics.set(key, {
+      chatId: turn.chatId,
+      ...(turn.threadId != null ? { threadId: turn.threadId } : {}),
+    })
+  }
+  if (!topics.size) return
+  const sends = Promise.allSettled([...topics.values()].map(topic => {
+    const threadId = effectiveSendThreadId(topic.threadId)
+    return bot.api.sendMessage(
+      topic.chatId,
+      '♻️ Бот сейчас перезапустится. Незавершённую задачу продолжу после запуска.',
+      threadId != null ? { message_thread_id: threadId } : {},
+    )
+  }))
+  await Promise.race([
+    sends,
+    new Promise(resolve => setTimeout(resolve, 3_000)),
+  ])
+}
+
+async function gracefulShutdown(code: number, skipTopic?: string): Promise<never> {
+  if (gracefulShutdownStarted) return new Promise(() => {})
+  gracefulShutdownStarted = true
+  shuttingDown = true
+  try { scheduler?.stop() } catch {}
+  await notifyActiveChatsBeforeRestart(skipTopic).catch(error => {
+    process.stderr.write(`telegram daemon: restart notification failed: ${error}\n`)
+  })
+  shutdown(code)
+}
+
 process.on('SIGTERM', () => {
   process.stderr.write('telegram daemon: SIGTERM, shutting down\n')
-  shutdown(0)
+  void gracefulShutdown(0)
 })
-process.on('SIGINT', () => shutdown(0))
+process.on('SIGINT', () => { void gracefulShutdown(0) })
 process.on('uncaughtException', err => {
   process.stderr.write(`telegram daemon: uncaught exception: ${err}\n`)
 })
@@ -586,6 +664,9 @@ function tgMarkdown(text: string): string | null {
  *  successful send; false (incl. when the flag is off or the API rejects it)
  *  means the caller should fall back to the existing MarkdownV2/plain path. */
 const AGENT_RICH = process.env.AGENT_RICH === '1'
+// Rich drafts are Telegram's temporary 30-second previews. Keep them opt-in so
+// the live "thinking/tool" log remains a normal editable Telegram message.
+const AGENT_RICH_DRAFT = process.env.AGENT_RICH_DRAFT === '1'
 // Monotonic, non-zero draft id for sendRichMessageDraft. Reused within one
 // streaming turn so Telegram animates the updates; new per turn.
 let __draftSeq = 0
@@ -607,6 +688,25 @@ async function sendRich(
     return true
   } catch (e) {
     process.stderr.write(`telegram daemon: sendRichMessage failed, falling back: ${e}\n`)
+    return false
+  }
+}
+
+async function editRich(
+  chat_id: string,
+  message_id: number,
+  markdown: string,
+): Promise<boolean> {
+  if (!AGENT_RICH) return false
+  try {
+    await (bot.api.raw as any).editMessageText({
+      chat_id,
+      message_id,
+      rich_message: { markdown },
+    })
+    return true
+  } catch (e) {
+    process.stderr.write(`telegram daemon: editMessageText(rich) failed, falling back: ${e}\n`)
     return false
   }
 }
@@ -647,6 +747,52 @@ async function sendAgentReply(
   }
 }
 
+type AgentRenderedReply = {
+  text: string
+  topicTitle?: string
+  scheduleControl?: ScheduleControl
+  scheduleError?: string
+}
+
+type StreamAgentReplyOptions = {
+  replyTo?: number
+  requestTopicTitle?: boolean
+  topicSourceText?: string
+  developerInstruction?: string
+  displayPrefix?: string
+  parseScheduleControl?: boolean
+}
+
+function parseAgentReplyMetadata(
+  raw: string,
+  requestTopicTitle: boolean,
+  topicSourceText: string,
+  parseScheduler: boolean,
+  final = false,
+): {
+  text: string
+  topicTitle?: string
+  scheduleControl?: ScheduleControl
+  scheduleError?: string
+} {
+  const topic = requestTopicTitle
+    ? parseTopicTitleReply(raw, topicSourceText, AGENT_AUTO_TITLE_MAX, final)
+    : { text: raw, title: undefined, pending: false }
+  const scheduled = parseScheduler
+    ? parseScheduleReply(topic.text, { final })
+    : { text: topic.text, pending: false }
+  return {
+    text: scheduled.text,
+    ...(topic.title ? { topicTitle: topic.title } : {}),
+    ...('control' in scheduled && scheduled.control
+      ? { scheduleControl: scheduled.control }
+      : {}),
+    ...('error' in scheduled && scheduled.error
+      ? { scheduleError: scheduled.error }
+      : {}),
+  }
+}
+
 /** Stream an agent's reply into a single Telegram message: send a ⌛ placeholder,
  *  edit it (throttled) as text streams in, then render the final result —
  *  chunking the overflow into follow-up messages. */
@@ -655,8 +801,16 @@ async function streamAgentReply(
   threadId: number | undefined,
   tkey: string | undefined,
   prompt: string,
-  replyTo: number | undefined,
-): Promise<void> {
+  options: StreamAgentReplyOptions = {},
+): Promise<AgentRenderedReply> {
+  const {
+    replyTo,
+    requestTopicTitle = false,
+    topicSourceText = '',
+    developerInstruction,
+    displayPrefix = '',
+    parseScheduleControl = true,
+  } = options
   const tid = effectiveSendThreadId(threadId)
   const baseOpts = {
     ...(replyTo != null ? { reply_parameters: { message_id: replyTo } } : {}),
@@ -668,12 +822,16 @@ async function streamAgentReply(
   // (the method takes a numeric private chat_id; supergroup ids are negative).
   // The ⌛ placeholder + Stop button stay for control and graceful fallback; the
   // draft is the animated rich preview, and the final persist is sendRich() below.
-  const useDraft = AGENT_RICH && !chat_id.startsWith('-')
+  const useDraft = AGENT_RICH && AGENT_RICH_DRAFT && !chat_id.startsWith('-')
   const draft_id = nextDraftId()
   const escHtml = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   try {
-    const ph = await bot.api.sendMessage(chat_id, '💭 Думаю…', { ...baseOpts, reply_markup: stopKb })
+    const ph = await bot.api.sendMessage(
+      chat_id,
+      `${displayPrefix}💭 Думаю…`,
+      { ...baseOpts, reply_markup: stopKb },
+    )
     mid = ph.message_id
   } catch (e) {
     process.stderr.write(`telegram daemon: placeholder send failed: ${e}\n`)
@@ -694,7 +852,9 @@ async function streamAgentReply(
     if (mid == null) return
     // Show the answer text; while a tool/think runs with no new text, show the
     // activity (appended after any text, or alone before the first token).
-    const base = acc ? (status ? `${acc}\n\n${status}` : acc) : (status || '💭 Думаю…')
+    const base = acc
+      ? (status ? `${acc}\n\n${status}` : acc)
+      : `${displayPrefix}${status || '💭 Думаю…'}`
     const body = base.length > STREAM_CAP ? base.slice(0, STREAM_CAP) + ' …' : base
     if (body === lastShown) return
     lastEdit = Date.now()
@@ -703,7 +863,7 @@ async function streamAgentReply(
       // Keep the placeholder as a compact status+Stop bar (not a bare ⌛): show
       // the current activity, or "answering" once text flows. The animated rich
       // answer itself streams via the draft below; Stop lives on this bar.
-      const bar = status || (acc ? '✍️ Отвечаю…' : '💭 Думаю…')
+      const bar = `${displayPrefix}${status || (acc ? '✍️ Отвечаю…' : '💭 Думаю…')}`
       if (mid != null && bar !== lastBar) {
         lastBar = bar
         bot.api.editMessageText(chat_id, mid, bar, { reply_markup: stopKb }).catch(() => {})
@@ -740,26 +900,60 @@ async function streamAgentReply(
     if (timer) return // trailing-edge throttle: guarantees the latest state shows
     timer = setTimeout(flush, Math.max(0, EDIT_MS - (Date.now() - lastEdit)))
   }
-  const onDelta = (a: string) => { acc = a; status = ''; schedule() }
+  const onDelta = (a: string) => {
+    const parsed = parseAgentReplyMetadata(
+      a,
+      requestTopicTitle,
+      topicSourceText,
+      parseScheduleControl,
+    )
+    acc = `${displayPrefix}${parsed.text}`
+    if (acc) status = ''
+    schedule()
+  }
   const onStatus = (s: string) => { status = s; schedule() }
 
-  let finalText: string
+  let rawFinalText: string
   try {
-    finalText = await runAgentTurn(chat_id, tkey, prompt, { onDelta, onStatus })
+    rawFinalText = await runAgentTurn(chat_id, tkey, prompt, {
+      onDelta,
+      onStatus,
+      requestTopicTitle,
+      developerInstruction,
+    })
   } catch (err) {
-    finalText = `⚠️ agent error: ${err instanceof Error ? err.message : String(err)}`
+    rawFinalText = `⚠️ agent error: ${err instanceof Error ? err.message : String(err)}`
   }
   if (timer) clearTimeout(timer)
+
+  const parsedFinal = parseAgentReplyMetadata(
+    rawFinalText,
+    requestTopicTitle,
+    topicSourceText,
+    parseScheduleControl,
+    true,
+  )
+  const finalText = `${displayPrefix}${parsedFinal.text || '(empty)'}`
 
   const access = loadAccess()
   const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
   const mode = access.chunkMode ?? 'length'
-  const body = finalText || '(empty)'
+  const body = finalText
+  const rendered: AgentRenderedReply = {
+    text: body,
+    ...(parsedFinal.topicTitle ? { topicTitle: parsedFinal.topicTitle } : {}),
+    ...(parsedFinal.scheduleControl ? { scheduleControl: parsedFinal.scheduleControl } : {}),
+    ...(parsedFinal.scheduleError ? { scheduleError: parsedFinal.scheduleError } : {}),
+  }
 
-  // Native rich message first (flagged): send it, then drop the ⌛ placeholder.
-  if (await sendRich(chat_id, tid, body, baseOpts)) {
-    if (mid != null) await bot.api.deleteMessage(chat_id, mid).catch(() => {})
-    return
+  // Native rich final (flagged). When a live placeholder exists, edit that same
+  // message instead of sending a separate rich message and deleting the status
+  // message. Deleting the placeholder makes Telegram show a disappearing/deleted
+  // "thinking" message in some clients.
+  if (mid != null) {
+    if (await editRich(chat_id, mid, body)) return rendered
+  } else if (await sendRich(chat_id, tid, body, baseOpts)) {
+    return rendered
   }
 
   // Final render: prefer a single MarkdownV2 message so formatting renders;
@@ -769,7 +963,7 @@ async function streamAgentReply(
     const ok = mid != null
       ? await bot.api.editMessageText(chat_id, mid, md, { parse_mode: 'MarkdownV2' }).then(() => true).catch(() => false)
       : await bot.api.sendMessage(chat_id, md, { ...baseOpts, parse_mode: 'MarkdownV2' }).then(() => true).catch(() => false)
-    if (ok) return
+    if (ok) return rendered
   }
   const chunks = chunk(body, limit, mode)
   if (mid != null) {
@@ -781,6 +975,228 @@ async function streamAgentReply(
     await bot.api
       .sendMessage(chat_id, chunks[i], tid != null ? { message_thread_id: tid } : {})
       .catch(e => process.stderr.write(`telegram daemon: agent reply send failed: ${e}\n`))
+  }
+  return rendered
+}
+
+function scheduledSessionKey(taskId: string): string {
+  return `sched-${taskId.replace(/-/g, '')}`
+}
+
+function scheduledTaskPrompt(task: ScheduleTask, run: ScheduleRun): string {
+  return [
+    `<scheduled-task name="${task.id}">`,
+    `Task name: ${task.name}`,
+    `Scheduled instant: ${new Date(run.scheduledFor).toISOString()}`,
+    `Schedule timezone: ${task.timezone}`,
+    `Working directory: ${task.cwd}`,
+    `Trigger: ${run.trigger}`,
+    '',
+    task.prompt,
+    '',
+    'Execute the task now. Return a concise Telegram-ready result with the concrete outcome.',
+    'Do not create, update, or delete scheduler entries from this scheduled run.',
+    '</scheduled-task>',
+  ].join('\n')
+}
+
+async function runScheduledTask(task: ScheduleTask, run: ScheduleRun): Promise<void> {
+  const sessionKey = scheduledSessionKey(task.id)
+  if (!hasTopicSession(task.chatId, sessionKey)) {
+    setTopicCwd(task.chatId, sessionKey, task.cwd)
+  }
+  const threadId = task.threadId != null ? Number(task.threadId) : undefined
+  const rendered = await streamAgentReply(
+    task.chatId,
+    Number.isFinite(threadId) ? threadId : undefined,
+    sessionKey,
+    scheduledTaskPrompt(task, run),
+    {
+      displayPrefix: `⏰ ${task.name}\n\n`,
+      parseScheduleControl: false,
+    },
+  )
+  if (rendered.text.includes('⚠️ agent error:')) {
+    throw new Error(rendered.text.slice(0, 1000))
+  }
+  if (rendered.text.includes('⏹ Остановлено.')) {
+    throw new Error('scheduled run was stopped by the user')
+  }
+}
+
+async function notifyInterruptedScheduledTask(task: ScheduleTask): Promise<void> {
+  const threadId = task.threadId != null ? Number(task.threadId) : undefined
+  await sendAgentReply(
+    task.chatId,
+    Number.isFinite(threadId) ? threadId : undefined,
+    `⚠️ Плановый запуск «${task.name}» был прерван перезапуском и не повторялся автоматически.`,
+    undefined,
+  )
+}
+
+if (SCHEDULER_ENABLED) {
+  try {
+    scheduler = new Scheduler(SCHEDULER_DB, SCHEDULER_TIMEZONE, {
+      onRun: runScheduledTask,
+      onInterrupted: notifyInterruptedScheduledTask,
+      log: message => process.stderr.write(`telegram scheduler: ${message}\n`),
+    })
+    process.stderr.write(
+      `telegram daemon: scheduler ON (db=${SCHEDULER_DB}, timezone=${SCHEDULER_TIMEZONE}, morning=${SCHEDULER_MORNING})\n`,
+    )
+  } catch (err) {
+    process.stderr.write(`telegram daemon: scheduler disabled after init error: ${err}\n`)
+  }
+}
+
+function schedulerInstruction(
+  chatId: string,
+  threadId: string | undefined,
+): string | undefined {
+  if (!scheduler) return undefined
+  try {
+    return buildScheduleDeveloperInstruction({
+      now: Date.now(),
+      timezone: SCHEDULER_TIMEZONE,
+      morningTime: SCHEDULER_MORNING,
+      tasks: scheduler.list(chatId, threadId),
+    })
+  } catch (err) {
+    process.stderr.write(`telegram scheduler: context failed: ${err}\n`)
+    return undefined
+  }
+}
+
+function scheduleStatus(task: ScheduleTask): string {
+  if (task.lastStatus === 'failed' || task.lastStatus === 'interrupted') return '⚠️'
+  if (task.status === 'active') return '▶️'
+  if (task.status === 'paused') return '⏸'
+  return '✅'
+}
+
+function scheduleListView(
+  chatId: string,
+  threadId: string | undefined,
+): { text: string; keyboard?: InlineKeyboard } {
+  if (!scheduler) return { text: '⚠️ Планировщик выключен.' }
+  const tasks = scheduler.list(chatId, threadId)
+  if (!tasks.length) return { text: 'Расписаний в этом треде пока нет.' }
+
+  const shown = tasks.slice(0, 20)
+  const lines = shown.map(task => {
+    const lastFailure = task.lastStatus === 'failed' || task.lastStatus === 'interrupted'
+      ? `\n   Последний запуск: ошибка${task.lastError ? ` — ${task.lastError.slice(0, 120)}` : ''}`
+      : ''
+    return `${scheduleStatus(task)} ${task.id.slice(0, 8)} · ${task.name}\n   ${describeSchedule(task)}${lastFailure}`
+  })
+  if (tasks.length > shown.length) lines.push(`…ещё ${tasks.length - shown.length}`)
+
+  const keyboard = new InlineKeyboard()
+  for (const task of shown.slice(0, 10)) {
+    if (task.status === 'active') {
+      keyboard.text(`⏸ ${task.id.slice(0, 8)}`, `sched:pause:${task.id}`)
+    } else if (task.status === 'paused') {
+      keyboard.text(`▶️ ${task.id.slice(0, 8)}`, `sched:resume:${task.id}`)
+    }
+    keyboard
+      .text('▶️ Сейчас', `sched:run:${task.id}`)
+      .text('🗑', `sched:delete:${task.id}`)
+      .row()
+  }
+  return { text: lines.join('\n\n'), keyboard }
+}
+
+async function sendScheduleList(
+  chatId: string,
+  threadId: number | undefined,
+): Promise<void> {
+  const view = scheduleListView(chatId, threadId != null ? String(threadId) : undefined)
+  await bot.api.sendMessage(chatId, view.text, {
+    ...(threadId != null ? { message_thread_id: threadId } : {}),
+    ...(view.keyboard ? { reply_markup: view.keyboard } : {}),
+  })
+}
+
+async function sendScheduleProposal(
+  proposal: ScheduleProposal,
+  threadId: number | undefined,
+): Promise<void> {
+  if (!scheduler) return
+  const keyboard = new InlineKeyboard()
+    .text('✅ Подтвердить', `sched:ok:${proposal.id}`)
+    .text('❌ Отмена', `sched:no:${proposal.id}`)
+  await bot.api.sendMessage(proposal.chatId, scheduler.describeProposal(proposal), {
+    ...(threadId != null ? { message_thread_id: threadId } : {}),
+    reply_markup: keyboard,
+  })
+}
+
+async function handleScheduleControl(
+  chatId: string,
+  threadId: number | undefined,
+  tkey: string | undefined,
+  control: ScheduleControl | undefined,
+  parseError: string | undefined,
+): Promise<void> {
+  if (parseError) {
+    await sendAgentReply(
+      chatId,
+      threadId,
+      `⚠️ Не удалось разобрать команду расписания: ${parseError}`,
+      undefined,
+    )
+    return
+  }
+  if (!control || !scheduler) return
+  try {
+    if (control.action === 'create') {
+      const proposal = scheduler.proposeCreate(
+        chatId,
+        tkey,
+        getTopicCwd(chatId, tkey),
+        control.draft,
+      )
+      await sendScheduleProposal(proposal, threadId)
+      return
+    }
+    if (control.action === 'list') {
+      await sendScheduleList(chatId, threadId)
+      return
+    }
+    if (control.action === 'update') {
+      const proposal = scheduler.proposeUpdate(chatId, tkey, control.taskId, control.changes)
+      await sendScheduleProposal(proposal, threadId)
+      return
+    }
+    if (control.action === 'delete') {
+      const proposal = scheduler.proposeDelete(chatId, tkey, control.taskId)
+      await sendScheduleProposal(proposal, threadId)
+      return
+    }
+    if (control.action === 'pause') {
+      const task = scheduler.pause(chatId, tkey, control.taskId)
+      await sendAgentReply(chatId, threadId, `⏸ «${task.name}» на паузе.`, undefined)
+      return
+    }
+    if (control.action === 'resume') {
+      const task = scheduler.resume(chatId, tkey, control.taskId)
+      await sendAgentReply(chatId, threadId, `▶️ «${task.name}» снова активна.`, undefined)
+      return
+    }
+    await sendAgentReply(
+      chatId,
+      threadId,
+      'Для ручного запуска нажмите «▶️ Сейчас» у нужной задачи.',
+      undefined,
+    )
+    await sendScheduleList(chatId, threadId)
+  } catch (err) {
+    await sendAgentReply(
+      chatId,
+      threadId,
+      `⚠️ Не удалось изменить расписание: ${err instanceof Error ? err.message : String(err)}`,
+      undefined,
+    )
   }
 }
 
@@ -1028,6 +1444,51 @@ await new Promise<void>(resolve => {
 
 const bot = new Bot(TOKEN)
 let botUsername = ''
+const TOPIC_ICON_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+let topicIconIdsCache: { expiresAt: number; ids: Map<string, string> } | undefined
+let topicIconIdsPromise: Promise<Map<string, string>> | undefined
+
+async function loadTopicIconIds(): Promise<Map<string, string>> {
+  if (topicIconIdsCache && topicIconIdsCache.expiresAt > Date.now()) {
+    return topicIconIdsCache.ids
+  }
+  if (!topicIconIdsPromise) {
+    topicIconIdsPromise = (async () => {
+      const stickers = await (bot.api.raw as any).getForumTopicIconStickers()
+      if (!Array.isArray(stickers)) throw new Error('getForumTopicIconStickers returned a non-array result')
+      const result = new Map<string, string>()
+      for (const sticker of stickers) {
+        if (
+          sticker?.type !== 'custom_emoji' ||
+          typeof sticker.emoji !== 'string' ||
+          typeof sticker.custom_emoji_id !== 'string'
+        ) continue
+        const key = topicIconKey(sticker.emoji)
+        if (!result.has(key)) result.set(key, sticker.custom_emoji_id)
+      }
+      if (!result.size) throw new Error('getForumTopicIconStickers returned no usable custom emoji')
+      topicIconIdsCache = { expiresAt: Date.now() + TOPIC_ICON_CACHE_TTL_MS, ids: result }
+      return result
+    })()
+  }
+  const pending = topicIconIdsPromise
+  try {
+    return await pending
+  } finally {
+    if (topicIconIdsPromise === pending) topicIconIdsPromise = undefined
+  }
+}
+
+async function resolveTopicIconId(emoji: string | undefined): Promise<string | undefined> {
+  if (!emoji) return undefined
+  try {
+    const ids = await loadTopicIconIds()
+    return ids.get(topicIconKey(emoji))
+  } catch (e) {
+    process.stderr.write(`telegram daemon: topic icon lookup failed: ${e}\n`)
+    return undefined
+  }
+}
 
 type AttachmentMeta = {
   kind: string
@@ -1062,6 +1523,7 @@ type AgentBatch = {
   tkey: string | undefined
   replyTo: number | undefined
   hasAttachment: boolean
+  shouldRenameTopic: boolean
   items: AgentInboundItem[]
   timer: ReturnType<typeof setTimeout>
 }
@@ -1083,6 +1545,58 @@ function agentInboxBase(chat_id: string, tkey: string | undefined): string {
     ? expandHomePath(AGENT_INBOX_DIR)
     : join(getTopicCwd(chat_id, tkey), '.telegram-inbox')
   return join(base, topicDir)
+}
+
+function shouldRenameNewTopic(item: AgentInboundItem): boolean {
+  return AGENT_AUTO_TITLE &&
+    item.threadId != null &&
+    item.threadId !== 1 &&
+    !hasTopicSession(item.chat_id, item.tkey)
+}
+
+function topicSource(items: AgentInboundItem[]): string {
+  return items.map(item => item.text).filter(Boolean).join('\n')
+}
+
+function inferTopicTitle(items: AgentInboundItem[]): string | undefined {
+  const firstAttachment = items.flatMap(item => item.attachments).find(a => a.name)
+  return inferFallbackTopicTitle(
+    items.map(item => item.text),
+    firstAttachment?.name,
+    AGENT_AUTO_TITLE_MAX,
+  )
+}
+
+function shouldRenameAfterReply(reply: string): boolean {
+  return !reply.startsWith('⚠️ agent error:') && !reply.startsWith('⏹')
+}
+
+async function maybeRenameTopic(batch: AgentBatch, reply: string, agentTitle?: string): Promise<void> {
+  if (!batch.shouldRenameTopic || batch.threadId == null) return
+  if (!shouldRenameAfterReply(reply)) return
+  const decoratedTitle = agentTitle ?? inferTopicTitle(batch.items)
+  if (!decoratedTitle) return
+  const title = splitTopicTitle(decoratedTitle, AGENT_AUTO_TITLE_MAX)
+  if (!title) return
+  const customEmojiId = await resolveTopicIconId(title.iconEmoji)
+  try {
+    const params: Record<string, unknown> = {
+      chat_id: batch.chat_id,
+      message_thread_id: batch.threadId,
+      name: title.name,
+    }
+    // Set an icon only when Telegram's live allowlist returned an opaque ID.
+    // No match or lookup failure means name-only edit: never put Unicode emoji
+    // into `name` or into the custom-ID field.
+    if (customEmojiId) params.icon_custom_emoji_id = customEmojiId
+    await (bot.api.raw as any).editForumTopic(params)
+    process.stderr.write(
+      `telegram daemon: renamed topic ${batch.chat_id}:${batch.threadId} to "${title.name}"` +
+      `${customEmojiId ? ` icon=${title.iconEmoji}` : ''}\n`,
+    )
+  } catch (e) {
+    process.stderr.write(`telegram daemon: topic rename failed for ${batch.chat_id}:${batch.threadId}: ${e}\n`)
+  }
 }
 
 function fileExtFromTelegramPath(filePath: string, fallback = 'bin'): string {
@@ -1169,11 +1683,13 @@ function enqueueAgentInbound(item: AgentInboundItem): void {
   const key = agentBatchKey(item.chat_id, item.tkey)
   const existing = agentBatches.get(key)
   const hasAttachment = item.attachments.length > 0 || item.attachmentDownloads.length > 0
+  const shouldRenameTopic = shouldRenameNewTopic(item)
   if (existing) {
     clearTimeout(existing.timer)
     existing.items.push(item)
     existing.replyTo = item.messageId
     existing.hasAttachment = existing.hasAttachment || hasAttachment || !!item.mediaGroupId
+    existing.shouldRenameTopic = existing.shouldRenameTopic || shouldRenameTopic
     const delay = existing.hasAttachment ? AGENT_FILE_BATCH_MS : AGENT_BATCH_MS
     existing.timer = setTimeout(() => {
       void flushAgentBatch(key).catch(err => process.stderr.write(`telegram daemon: agent batch failed: ${err}\n`))
@@ -1187,6 +1703,7 @@ function enqueueAgentInbound(item: AgentInboundItem): void {
     tkey: item.tkey,
     replyTo: item.messageId,
     hasAttachment: hasAttachment || !!item.mediaGroupId,
+    shouldRenameTopic,
     items: [item],
     timer: setTimeout(() => {
       void flushAgentBatch(key).catch(err => process.stderr.write(`telegram daemon: agent batch failed: ${err}\n`))
@@ -1209,21 +1726,136 @@ async function flushAgentBatch(key: string): Promise<void> {
   }
 
   const prompt = buildAgentBatchPrompt(batch.items)
-  if (AGENT_STREAM) {
-    await streamAgentReply(batch.chat_id, batch.threadId, batch.tkey, prompt, batch.replyTo)
-    return
+  const titleSource = topicSource(batch.items)
+  const turn: RecoverableTurn = {
+    id: randomBytes(12).toString('hex'),
+    chatId: batch.chat_id,
+    ...(batch.threadId != null ? { threadId: batch.threadId } : {}),
+    ...(batch.tkey ? { topicKey: batch.tkey } : {}),
+    ...(batch.replyTo != null ? { replyTo: batch.replyTo } : {}),
+    prompt,
+    titleSource,
+    requestTopicTitle: batch.shouldRenameTopic,
+    createdAt: Date.now(),
+    recoveryCount: 0,
   }
+  turnRecovery.put(turn)
+  await executeRecoverableTurn(turn, batch)
+}
+
+function recoveryPrompt(turn: RecoverableTurn): string {
+  return [
+    'The Telegram daemon restarted while your previous turn was still running.',
+    'Continue and finish the interrupted request using the existing session and current filesystem/system state.',
+    'Do not repeat external side effects or completed work. Inspect current state first when duplication is possible.',
+    'Original Telegram request for reference:',
+    '',
+    turn.prompt,
+  ].join('\n')
+}
+
+async function executeRecoverableTurn(
+  turn: RecoverableTurn,
+  batch?: AgentBatch,
+  recovered = false,
+): Promise<void> {
+  const scheduleInstruction = schedulerInstruction(turn.chatId, turn.topicKey)
+  const prompt = recovered ? recoveryPrompt(turn) : turn.prompt
   try {
-    const reply = await runAgentTurn(batch.chat_id, batch.tkey, prompt)
-    await sendAgentReply(batch.chat_id, batch.threadId, reply, batch.replyTo)
-  } catch (err) {
-    process.stderr.write(`telegram daemon: agent turn failed: ${err}\n`)
-    await sendAgentReply(
-      batch.chat_id,
-      batch.threadId,
-      `⚠️ agent error: ${err instanceof Error ? err.message : String(err)}`,
-      batch.replyTo,
-    )
+    if (AGENT_STREAM) {
+      const rendered = await streamAgentReply(
+        turn.chatId,
+        turn.threadId,
+        turn.topicKey,
+        prompt,
+        {
+          replyTo: turn.replyTo,
+          requestTopicTitle: turn.requestTopicTitle,
+          topicSourceText: turn.titleSource,
+          developerInstruction: scheduleInstruction,
+          parseScheduleControl: !!scheduleInstruction,
+          ...(recovered ? { displayPrefix: '♻️ ' } : {}),
+        },
+      )
+      if (batch) await maybeRenameTopic(batch, rendered.text, rendered.topicTitle)
+      await handleScheduleControl(
+        turn.chatId,
+        turn.threadId,
+        turn.topicKey,
+        rendered.scheduleControl,
+        rendered.scheduleError,
+      )
+      return
+    }
+    try {
+      const rawReply = await runAgentTurn(turn.chatId, turn.topicKey, prompt, {
+        requestTopicTitle: turn.requestTopicTitle,
+        developerInstruction: scheduleInstruction,
+      })
+      const parsed = parseAgentReplyMetadata(
+        rawReply,
+        turn.requestTopicTitle,
+        turn.titleSource,
+        !!scheduleInstruction,
+        true,
+      )
+      const reply = parsed.text || '(empty)'
+      await sendAgentReply(turn.chatId, turn.threadId, reply, turn.replyTo)
+      if (batch) await maybeRenameTopic(batch, reply, parsed.topicTitle)
+      await handleScheduleControl(
+        turn.chatId,
+        turn.threadId,
+        turn.topicKey,
+        parsed.scheduleControl,
+        parsed.scheduleError,
+      )
+    } catch (err) {
+      process.stderr.write(`telegram daemon: agent turn failed: ${err}\n`)
+      await sendAgentReply(
+        turn.chatId,
+        turn.threadId,
+        `⚠️ agent error: ${err instanceof Error ? err.message : String(err)}`,
+        turn.replyTo,
+      )
+    }
+  } finally {
+    turnRecovery.remove(turn.id)
+  }
+}
+
+async function resumeInterruptedTurns(): Promise<void> {
+  const pending = turnRecovery.list()
+  if (!pending.length) return
+  process.stderr.write(`telegram daemon: recovering ${pending.length} interrupted interactive turn(s)\n`)
+
+  const notified = new Set<string>()
+  for (const turn of pending) {
+    const key = `${turn.chatId}:${turn.threadId ?? ''}`
+    if (!notified.has(key)) {
+      notified.add(key)
+      await sendAgentReply(
+        turn.chatId,
+        turn.threadId,
+        '♻️ Перезапуск завершён. Продолжаю незавершённую задачу…',
+      ).catch(() => {})
+    }
+
+    if (turn.recoveryCount >= 3) {
+      await sendAgentReply(
+        turn.chatId,
+        turn.threadId,
+        '⚠️ Не удалось восстановить задачу после трёх перезапусков. Отправьте запрос ещё раз.',
+        turn.replyTo,
+      ).catch(() => {})
+      turnRecovery.remove(turn.id)
+      continue
+    }
+    const recovered = turnRecovery.incrementRecovery(turn.id)
+    if (recovered) {
+      void executeRecoverableTurn(recovered, undefined, true).catch(error => {
+        process.stderr.write(`telegram daemon: recovered turn failed: ${error}\n`)
+      })
+    }
   }
 }
 
@@ -1388,6 +2020,8 @@ async function handleInbound(
 
 // ---- Bot commands & handlers ----------------------------------------------
 
+let restartRequested = false
+
 function dmCommandGate(ctx: Context): { access: Access; senderId: string } | null {
   const chatType = ctx.chat?.type
   if (chatType !== 'private') return null
@@ -1411,7 +2045,9 @@ bot.command('help', async ctx => {
   if (!gated) return
   await ctx.reply(
     `/start — pairing instructions\n` +
-    `/status — check your pairing state`,
+    `/status — check your pairing state\n` +
+    `/schedules — scheduled tasks in this topic\n` +
+    `/restart — fully restart the Telegram daemon`,
   )
 })
 
@@ -1433,11 +2069,138 @@ bot.command('status', async ctx => {
   await ctx.reply(`Not paired. Send me a message to get a pairing code.`)
 })
 
+bot.command('schedules', async ctx => {
+  const result = gate(ctx)
+  if (result.action === 'drop') return
+  if (result.action === 'pair') {
+    await ctx.reply(`Pairing required — run in Claude Code:\n\n/telegram:access pair ${result.code}`)
+    return
+  }
+  const threadId = ctx.message?.message_thread_id
+  await sendScheduleList(String(ctx.chat.id), threadId)
+})
+
+bot.command('restart', async ctx => {
+  const result = gate(ctx)
+  if (result.action === 'drop') return
+  if (result.action === 'pair') {
+    await ctx.reply(`Pairing required — run in Claude Code:\n\n/telegram:access pair ${result.code}`)
+    return
+  }
+
+  const chatId = String(ctx.chat.id)
+  const threadId = ctx.message?.message_thread_id
+  if (restartRequested) {
+    await sendAgentReply(chatId, threadId, '♻️ Перезапуск уже запущен…', ctx.message?.message_id)
+    return
+  }
+  restartRequested = true
+  await sendAgentReply(
+    chatId,
+    threadId,
+    '♻️ Сейчас перезапущу Telegram daemon. Активные задачи продолжатся после запуска.',
+    ctx.message?.message_id,
+  )
+  process.stderr.write(`telegram daemon: /restart requested in ${chatId}:${threadId ?? ''}\n`)
+  // Notify other active topics, then exit through the normal shutdown path.
+  // launchd KeepAlive starts a fresh process, which reloads the recovery journal.
+  setTimeout(() => {
+    void gracefulShutdown(0, `${chatId}:${threadId ?? ''}`)
+  }, 250)
+})
+
+function schedulerCallbackAllowed(ctx: Context): boolean {
+  const senderId = ctx.from ? String(ctx.from.id) : ''
+  const message = ctx.callbackQuery?.message
+  if (!senderId || !message) return false
+  const access = loadAccess()
+  if (message.chat.type === 'private') return access.allowFrom.includes(senderId)
+  if (message.chat.type !== 'group' && message.chat.type !== 'supergroup') return false
+  const policy = access.groups[String(message.chat.id)]
+  if (!policy) return false
+  const threadId = message.message_thread_id
+  const topic = threadId != null ? policy.topics?.[String(threadId)] : undefined
+  if (topic?.enabled === false) return false
+  const allowed = topic?.allowFrom ?? policy.allowFrom ?? []
+  return allowed.length === 0 || allowed.includes(senderId)
+}
+
 // Permission-button handler. allowFrom-gated to prevent strangers clicking
 // buttons we accidentally sent them. When approved, sends the structured
 // resolution back to the originating client.
 bot.on('callback_query:data', async ctx => {
   const data = ctx.callbackQuery.data
+  const scheduleMatch = /^sched:(ok|no|pause|resume|run|delete):([a-f0-9-]{36})$/i.exec(data)
+  if (scheduleMatch) {
+    if (!schedulerCallbackAllowed(ctx)) {
+      await ctx.answerCallbackQuery({ text: 'Not authorized.' }).catch(() => {})
+      return
+    }
+    if (!scheduler) {
+      await ctx.answerCallbackQuery({ text: 'Планировщик выключен.' }).catch(() => {})
+      return
+    }
+    const message = ctx.callbackQuery.message
+    if (!message) {
+      await ctx.answerCallbackQuery({ text: 'Сообщение уже недоступно.' }).catch(() => {})
+      return
+    }
+    const chatId = String(message.chat.id)
+    const threadId = message.message_thread_id
+    const tkey = threadId != null ? String(threadId) : undefined
+    const [, action, id] = scheduleMatch
+    try {
+      if (action === 'ok') {
+        const result = scheduler.confirmProposal(id, chatId, tkey)
+        if (result.deletedTaskId) {
+          removeTopicSession(chatId, scheduledSessionKey(result.deletedTaskId))
+        }
+        if (result.action === 'update' && result.task) {
+          setTopicCwd(chatId, scheduledSessionKey(result.task.id), result.task.cwd)
+        }
+        const text = result.action === 'create'
+          ? `✅ Расписание «${result.task!.name}» создано.\n${describeSchedule(result.task!)}`
+          : result.action === 'update'
+            ? `✅ Расписание «${result.task!.name}» обновлено.\n${describeSchedule(result.task!)}`
+            : `✅ Расписание «${result.deletedTaskName}» удалено.`
+        await ctx.answerCallbackQuery({ text: 'Готово' }).catch(() => {})
+        await ctx.editMessageText(text).catch(() => {})
+        return
+      }
+      if (action === 'no') {
+        const cancelled = scheduler.cancelProposal(id, chatId, tkey)
+        await ctx.answerCallbackQuery({ text: cancelled ? 'Отменено' : 'Уже обработано' }).catch(() => {})
+        if (cancelled) await ctx.editMessageText('❌ Изменение расписания отменено.').catch(() => {})
+        return
+      }
+      if (action === 'pause') {
+        scheduler.pause(chatId, tkey, id)
+        await ctx.answerCallbackQuery({ text: 'Поставлено на паузу' }).catch(() => {})
+      } else if (action === 'resume') {
+        scheduler.resume(chatId, tkey, id)
+        await ctx.answerCallbackQuery({ text: 'Расписание активно' }).catch(() => {})
+      } else if (action === 'run') {
+        scheduler.runNow(chatId, tkey, id)
+        await ctx.answerCallbackQuery({ text: 'Запускаю' }).catch(() => {})
+        return
+      } else {
+        const proposal = scheduler.proposeDelete(chatId, tkey, id)
+        await ctx.answerCallbackQuery().catch(() => {})
+        await sendScheduleProposal(proposal, threadId)
+        return
+      }
+      const view = scheduleListView(chatId, tkey)
+      await ctx.editMessageText(view.text, {
+        ...(view.keyboard ? { reply_markup: view.keyboard } : {}),
+      }).catch(() => {})
+    } catch (err) {
+      await ctx.answerCallbackQuery({
+        text: (err instanceof Error ? err.message : String(err)).slice(0, 180),
+        show_alert: true,
+      }).catch(() => {})
+    }
+    return
+  }
   // ⏹ Stop button on a streaming agent message: kill that topic's agent turn.
   const stopM = /^stop:([^:]*):(.*)$/.exec(data)
   if (stopM) {
@@ -1614,6 +2377,12 @@ void (async () => {
     await bot.init()
     botUsername = bot.botInfo.username
     process.stderr.write(`telegram daemon: initialized @${botUsername}\n`)
+    if (MULTI_SESSION) {
+      void resumeInterruptedTurns().catch(error => {
+        process.stderr.write(`telegram daemon: turn recovery startup failed: ${error}\n`)
+      })
+    }
+    scheduler?.start()
   } catch (err) {
     process.stderr.write(`telegram daemon: bot init failed: ${err}\n`)
     shutdown(1)
@@ -1631,6 +2400,8 @@ void (async () => {
               { command: 'start', description: 'Welcome and setup guide' },
               { command: 'help', description: 'What this bot can do' },
               { command: 'status', description: 'Check your pairing status' },
+              { command: 'schedules', description: 'Manage scheduled tasks in this topic' },
+              { command: 'restart', description: 'Fully restart the Telegram daemon' },
             ],
             { scope: { type: 'all_private_chats' } },
           ).catch(() => {})

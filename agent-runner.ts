@@ -20,6 +20,7 @@ import { randomUUID } from 'crypto'
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
+import { TOPIC_TITLE_DEVELOPER_INSTRUCTION } from './topic-title'
 
 export type AgentProvider = 'claude' | 'codex'
 
@@ -62,6 +63,15 @@ const APPEND_SYSTEM_PROMPT =
   'The user sees only your final message; your tool calls and intermediate steps are ' +
   'not shown to them.'
 
+type AgentTurnOpts = {
+  onDelta?: (accumulated: string) => void
+  onStatus?: (status: string) => void
+  /** Ask the first turn to prepend a hidden semantic Telegram-topic title. */
+  requestTopicTitle?: boolean
+  /** Per-turn daemon instruction, e.g. the scheduler control protocol/context. */
+  developerInstruction?: string
+}
+
 let cfg: AgentConfig
 let SESSIONS_FILE = ''
 const sessions = new Map<string, SessionRec>()
@@ -89,6 +99,15 @@ export function stopTopic(chatId: string, threadId: string | undefined): boolean
   stopped.add(key)
   try { c.kill('SIGKILL') } catch {}
   return true
+}
+
+/** Forget a topic's persisted session after stopping any in-flight turn. */
+export function removeTopicSession(chatId: string, threadId: string | undefined): void {
+  const key = topicKey(chatId, threadId)
+  stopTopic(chatId, threadId)
+  sessions.delete(key)
+  queues.delete(key)
+  saveSessions()
 }
 
 /** Optional OS-level confinement (macOS): allow writes only to the agent's cwd,
@@ -138,6 +157,11 @@ export function getTopicCwd(chatId: string, threadId: string | undefined): strin
   return sessions.get(topicKey(chatId, threadId))?.cwd ?? cfg.cwd
 }
 
+/** Whether this Telegram topic already has a persisted CLI session. */
+export function hasTopicSession(chatId: string, threadId: string | undefined): boolean {
+  return sessions.has(topicKey(chatId, threadId))
+}
+
 function log(msg: string): void {
   process.stderr.write(`telegram agent: ${msg}\n`)
 }
@@ -176,7 +200,7 @@ export function runAgentTurn(
   chatId: string,
   threadId: string | undefined,
   prompt: string,
-  opts?: { onDelta?: (accumulated: string) => void; onStatus?: (status: string) => void },
+  opts?: AgentTurnOpts,
 ): Promise<string> {
   const key = topicKey(chatId, threadId)
   const prev = queues.get(key) ?? Promise.resolve()
@@ -189,7 +213,7 @@ export function runAgentTurn(
 async function doTurn(
   key: string,
   prompt: string,
-  opts?: { onDelta?: (accumulated: string) => void; onStatus?: (status: string) => void },
+  opts?: AgentTurnOpts,
 ): Promise<string> {
   let rec = sessions.get(key)
   if (!rec) {
@@ -218,6 +242,8 @@ async function doTurn(
       rec.sessionId,
       rec.cwd,
       prompt,
+      opts?.requestTopicTitle ?? false,
+      opts?.developerInstruction,
       opts?.onDelta,
       opts?.onStatus,
       onChild,
@@ -227,7 +253,12 @@ async function doTurn(
     result = r.result
     newSessionId = r.sessionId
   } else {
-    const args = ['-p', '--permission-mode', cfg.permissionMode, '--append-system-prompt', APPEND_SYSTEM_PROMPT]
+    const systemPrompt = [
+      APPEND_SYSTEM_PROMPT,
+      opts?.developerInstruction,
+      opts?.requestTopicTitle ? TOPIC_TITLE_DEVELOPER_INSTRUCTION : undefined,
+    ].filter(Boolean).join('\n\n')
+    const args = ['-p', '--permission-mode', cfg.permissionMode, '--append-system-prompt', systemPrompt]
     if (cfg.model) args.push('--model', cfg.model)
     if (rec.started) args.push('--resume', rec.sessionId)
     else args.push('--session-id', rec.sessionId)
@@ -363,12 +394,27 @@ function buildCodexPrompt(prompt: string): string {
   ].join('\n')
 }
 
-function codexArgs(resume: boolean, sessionId: string, cwd: string): string[] {
+function codexArgs(
+  resume: boolean,
+  sessionId: string,
+  cwd: string,
+  requestTopicTitle: boolean,
+  developerInstruction?: string,
+): string[] {
   const args = resume
     ? ['exec', 'resume', '--json']
     : ['exec', '--json', '--skip-git-repo-check', '-C', cwd]
 
   if (cfg.model) args.push('-m', cfg.model)
+  const turnDeveloperInstruction = [
+    developerInstruction,
+    requestTopicTitle ? TOPIC_TITLE_DEVELOPER_INSTRUCTION : undefined,
+  ].filter(Boolean).join('\n\n')
+  if (turnDeveloperInstruction) {
+    // argv is passed directly to spawn (no shell). JSON string syntax is also a
+    // valid TOML basic string for Codex's `-c key=value` parser.
+    args.push('-c', `developer_instructions=${JSON.stringify(turnDeveloperInstruction)}`)
+  }
   if (cfg.codexDangerousBypass) {
     args.push('--dangerously-bypass-approvals-and-sandbox')
   } else if (!resume) {
@@ -385,6 +431,8 @@ function spawnCodex(
   sessionId: string,
   cwd: string,
   prompt: string,
+  requestTopicTitle: boolean,
+  developerInstruction?: string,
   onDelta?: (accumulated: string) => void,
   onStatus?: (status: string) => void,
   onChild?: (c: ChildProcess) => void,
@@ -397,7 +445,7 @@ function spawnCodex(
     let newSessionId = ''
     const messages: string[] = []
     let idleTimer: ReturnType<typeof setTimeout> | undefined
-    const args = codexArgs(resume, sessionId, cwd)
+    const args = codexArgs(resume, sessionId, cwd, requestTopicTitle, developerInstruction)
     const [bin, spawnArgs] = wrapSandbox(cwd, args)
     const child = spawn(bin, spawnArgs, { cwd, env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
 

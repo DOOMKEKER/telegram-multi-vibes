@@ -9,7 +9,8 @@ This fork adds **topic awareness** end-to-end. Two flavours of topics work the s
 1. **Threaded Mode in DMs (Bot API 9.4+, recommended for personal use).** Toggle it on in @BotFather's mini-app: open BotFather's profile, tap **Open App**, pick your bot, **Bot Settings → Threaded Mode**. Once on, your DM with the bot becomes a forum — you can create topics inside the chat, and each topic carries its own `message_thread_id`. Messages arrive with `thread_id` in the `<channel>` meta and replies thread back automatically. No supergroup needed.
 2. **Forum supergroups** also work. The same `thread_id` plumbing applies, plus per-topic access policy via `/telegram:access topic …` — see [ACCESS.md](./ACCESS.md#topics).
 
-Multi-session support (one bot driving several concurrent Claude Code sessions, each bound to a topic) is the next milestone.
+The always-on daemon can drive several concurrent Claude/Codex sessions, one
+per topic; see [docs/DEPLOY.md](./docs/DEPLOY.md).
 
 ## Prerequisites
 
@@ -87,6 +88,23 @@ Quick reference: IDs are **numeric user IDs** (get yours from [@userinfobot](htt
 
 Inbound messages trigger a typing indicator automatically — Telegram shows
 "botname is typing…" while the assistant works on a response.
+
+## Scheduled tasks
+
+In always-on multi-session mode, ask the agent to execute a concrete task later
+or repeatedly, for example: "run this on 24 July at 21:00" or "check the server
+every morning". The daemon stores schedules in SQLite, asks for confirmation,
+starts a dedicated CLI-agent session when due, and posts the result to the
+originating topic. Use `/schedules` to pause, resume, run, or delete tasks.
+
+The daemon must be running when a task is due. If the computer sleeps, overdue
+tasks are handled on wake; use an always-on host when exact wall-clock execution
+is required. See [docs/DEPLOY.md](./docs/DEPLOY.md) for configuration.
+
+Interactive agent turns are restart-aware: active topics are warned before a
+graceful daemon restart, unfinished requests are journaled locally, and the new
+process resumes them in the same topic sessions. Scheduled runs retain their
+stricter no-automatic-retry behavior to avoid duplicate side effects.
 
 ## Photos
 
