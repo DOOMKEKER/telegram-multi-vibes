@@ -45,6 +45,7 @@ import {
   hasTopicSession,
   stopTopic,
   removeTopicSession,
+  resetTopicSession,
 } from './agent-runner'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
@@ -696,6 +697,7 @@ async function editRich(
   chat_id: string,
   message_id: number,
   markdown: string,
+  replyMarkup?: InlineKeyboard,
 ): Promise<boolean> {
   if (!AGENT_RICH) return false
   try {
@@ -703,6 +705,7 @@ async function editRich(
       chat_id,
       message_id,
       rich_message: { markdown },
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     })
     return true
   } catch (e) {
@@ -716,11 +719,13 @@ async function sendAgentReply(
   threadId: number | undefined,
   text: string,
   replyTo: number | undefined,
+  replyMarkup?: InlineKeyboard,
 ): Promise<void> {
   const tid = effectiveSendThreadId(threadId)
   const baseOpts = {
     ...(replyTo != null ? { reply_parameters: { message_id: replyTo } } : {}),
     ...(tid != null ? { message_thread_id: tid } : {}),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   }
   // Native rich message first (flagged); falls through to MarkdownV2/plain.
   if (await sendRich(chat_id, tid, text, baseOpts)) return
@@ -742,6 +747,7 @@ async function sendAgentReply(
       .sendMessage(chat_id, chunks[i], {
         ...(i === 0 && replyTo != null ? { reply_parameters: { message_id: replyTo } } : {}),
         ...(tid != null ? { message_thread_id: tid } : {}),
+        ...(i === 0 && replyMarkup ? { reply_markup: replyMarkup } : {}),
       })
       .catch(e => process.stderr.write(`telegram daemon: agent reply send failed: ${e}\n`))
   }
@@ -761,6 +767,7 @@ type StreamAgentReplyOptions = {
   developerInstruction?: string
   displayPrefix?: string
   parseScheduleControl?: boolean
+  showClearButton?: boolean
 }
 
 function parseAgentReplyMetadata(
@@ -810,6 +817,7 @@ async function streamAgentReply(
     developerInstruction,
     displayPrefix = '',
     parseScheduleControl = true,
+    showClearButton = false,
   } = options
   const tid = effectiveSendThreadId(threadId)
   const baseOpts = {
@@ -945,14 +953,16 @@ async function streamAgentReply(
     ...(parsedFinal.scheduleControl ? { scheduleControl: parsedFinal.scheduleControl } : {}),
     ...(parsedFinal.scheduleError ? { scheduleError: parsedFinal.scheduleError } : {}),
   }
+  const finalKeyboard = showClearButton ? clearContextKeyboard() : undefined
+  const finalMarkup = finalKeyboard ? { reply_markup: finalKeyboard } : {}
 
   // Native rich final (flagged). When a live placeholder exists, edit that same
   // message instead of sending a separate rich message and deleting the status
   // message. Deleting the placeholder makes Telegram show a disappearing/deleted
   // "thinking" message in some clients.
   if (mid != null) {
-    if (await editRich(chat_id, mid, body)) return rendered
-  } else if (await sendRich(chat_id, tid, body, baseOpts)) {
+    if (await editRich(chat_id, mid, body, finalKeyboard)) return rendered
+  } else if (await sendRich(chat_id, tid, body, { ...baseOpts, ...finalMarkup })) {
     return rendered
   }
 
@@ -961,15 +971,15 @@ async function streamAgentReply(
   const md = tgMarkdown(body)
   if (md != null && md.length <= MAX_CHUNK_LIMIT) {
     const ok = mid != null
-      ? await bot.api.editMessageText(chat_id, mid, md, { parse_mode: 'MarkdownV2' }).then(() => true).catch(() => false)
-      : await bot.api.sendMessage(chat_id, md, { ...baseOpts, parse_mode: 'MarkdownV2' }).then(() => true).catch(() => false)
+      ? await bot.api.editMessageText(chat_id, mid, md, { parse_mode: 'MarkdownV2', ...finalMarkup }).then(() => true).catch(() => false)
+      : await bot.api.sendMessage(chat_id, md, { ...baseOpts, parse_mode: 'MarkdownV2', ...finalMarkup }).then(() => true).catch(() => false)
     if (ok) return rendered
   }
   const chunks = chunk(body, limit, mode)
   if (mid != null) {
-    await bot.api.editMessageText(chat_id, mid, chunks[0]).catch(() => {})
+    await bot.api.editMessageText(chat_id, mid, chunks[0], finalMarkup).catch(() => {})
   } else {
-    await bot.api.sendMessage(chat_id, chunks[0], baseOpts).catch(() => {})
+    await bot.api.sendMessage(chat_id, chunks[0], { ...baseOpts, ...finalMarkup }).catch(() => {})
   }
   for (let i = 1; i < chunks.length; i++) {
     await bot.api
@@ -1774,6 +1784,7 @@ async function executeRecoverableTurn(
           topicSourceText: turn.titleSource,
           developerInstruction: scheduleInstruction,
           parseScheduleControl: !!scheduleInstruction,
+          showClearButton: true,
           ...(recovered ? { displayPrefix: '♻️ ' } : {}),
         },
       )
@@ -1800,7 +1811,13 @@ async function executeRecoverableTurn(
         true,
       )
       const reply = parsed.text || '(empty)'
-      await sendAgentReply(turn.chatId, turn.threadId, reply, turn.replyTo)
+      await sendAgentReply(
+        turn.chatId,
+        turn.threadId,
+        reply,
+        turn.replyTo,
+        clearContextKeyboard(),
+      )
       if (batch) await maybeRenameTopic(batch, reply, parsed.topicTitle)
       await handleScheduleControl(
         turn.chatId,
@@ -1816,6 +1833,7 @@ async function executeRecoverableTurn(
         turn.threadId,
         `⚠️ agent error: ${err instanceof Error ? err.message : String(err)}`,
         turn.replyTo,
+        clearContextKeyboard(),
       )
     }
   } finally {
@@ -2030,6 +2048,48 @@ function dmCommandGate(ctx: Context): { access: Access; senderId: string } | nul
   return { access: loadAccess(), senderId: String(from.id) }
 }
 
+function clearContextKeyboard(): InlineKeyboard {
+  return new InlineKeyboard().text('🧹 Clear', 'context:clear')
+}
+
+function confirmClearContextKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('✅ Очистить', 'context:confirm')
+    .text('Отмена', 'context:cancel')
+}
+
+function clearInteractiveContext(chatId: string, threadId: number | undefined) {
+  const tkey = threadId != null ? String(threadId) : undefined
+  const batchKey = agentBatchKey(chatId, tkey)
+  const batch = agentBatches.get(batchKey)
+  if (batch) {
+    clearTimeout(batch.timer)
+    agentBatches.delete(batchKey)
+  }
+  for (const turn of turnRecovery.list()) {
+    if (turn.chatId === chatId && (turn.topicKey ?? undefined) === tkey) {
+      turnRecovery.remove(turn.id)
+    }
+  }
+  return resetTopicSession(chatId, tkey)
+}
+
+async function sendClearContextConfirmation(
+  chatId: string,
+  threadId: number | undefined,
+): Promise<void> {
+  await bot.api.sendMessage(
+    chatId,
+    'Очистить контекст этого треда? Рабочая папка и расписания сохранятся.',
+    {
+      ...(effectiveSendThreadId(threadId) != null
+        ? { message_thread_id: effectiveSendThreadId(threadId) }
+        : {}),
+      reply_markup: confirmClearContextKeyboard(),
+    },
+  )
+}
+
 bot.command('start', async ctx => {
   const gated = dmCommandGate(ctx)
   if (!gated) return
@@ -2046,6 +2106,7 @@ bot.command('help', async ctx => {
   await ctx.reply(
     `/start — pairing instructions\n` +
     `/status — check your pairing state\n` +
+    `/clear — clear this topic's agent context\n` +
     `/schedules — scheduled tasks in this topic\n` +
     `/restart — fully restart the Telegram daemon`,
   )
@@ -2080,6 +2141,20 @@ bot.command('schedules', async ctx => {
   await sendScheduleList(String(ctx.chat.id), threadId)
 })
 
+bot.command('clear', async ctx => {
+  const result = gate(ctx)
+  if (result.action === 'drop') return
+  if (result.action === 'pair') {
+    await ctx.reply(`Pairing required — run in Claude Code:\n\n/telegram:access pair ${result.code}`)
+    return
+  }
+  if (!MULTI_SESSION) {
+    await ctx.reply('Очистка контекста доступна только в multi-session режиме.')
+    return
+  }
+  await sendClearContextConfirmation(String(ctx.chat.id), ctx.message?.message_thread_id)
+})
+
 bot.command('restart', async ctx => {
   const result = gate(ctx)
   if (result.action === 'drop') return
@@ -2109,7 +2184,7 @@ bot.command('restart', async ctx => {
   }, 250)
 })
 
-function schedulerCallbackAllowed(ctx: Context): boolean {
+function callbackAllowed(ctx: Context): boolean {
   const senderId = ctx.from ? String(ctx.from.id) : ''
   const message = ctx.callbackQuery?.message
   if (!senderId || !message) return false
@@ -2130,9 +2205,48 @@ function schedulerCallbackAllowed(ctx: Context): boolean {
 // resolution back to the originating client.
 bot.on('callback_query:data', async ctx => {
   const data = ctx.callbackQuery.data
+  const contextMatch = /^context:(clear|confirm|cancel)$/.exec(data)
+  if (contextMatch) {
+    if (!callbackAllowed(ctx)) {
+      await ctx.answerCallbackQuery({ text: 'Not authorized.' }).catch(() => {})
+      return
+    }
+    if (!MULTI_SESSION) {
+      await ctx.answerCallbackQuery({ text: 'Multi-session режим выключен.' }).catch(() => {})
+      return
+    }
+    const message = ctx.callbackQuery.message
+    if (!message) {
+      await ctx.answerCallbackQuery({ text: 'Сообщение уже недоступно.' }).catch(() => {})
+      return
+    }
+    const action = contextMatch[1]
+    if (action === 'clear') {
+      await ctx.editMessageReplyMarkup({ reply_markup: confirmClearContextKeyboard() }).catch(() => {})
+      await ctx.answerCallbackQuery({ text: 'Нужно подтверждение' }).catch(() => {})
+      return
+    }
+    if (action === 'cancel') {
+      await ctx.editMessageReplyMarkup({ reply_markup: clearContextKeyboard() }).catch(() => {})
+      await ctx.answerCallbackQuery({ text: 'Отменено' }).catch(() => {})
+      return
+    }
+    const chatId = String(message.chat.id)
+    const threadId = message.message_thread_id
+    const result = clearInteractiveContext(chatId, threadId)
+    await ctx.editMessageReplyMarkup().catch(() => {})
+    await ctx.answerCallbackQuery({ text: 'Контекст очищен' }).catch(() => {})
+    await sendAgentReply(
+      chatId,
+      threadId,
+      `🧹 Контекст этого треда очищен.\n📂 Рабочая папка сохранена: ${result.cwd}\nСледующее сообщение начнёт новую сессию.`,
+      undefined,
+    )
+    return
+  }
   const scheduleMatch = /^sched:(ok|no|pause|resume|run|delete):([a-f0-9-]{36})$/i.exec(data)
   if (scheduleMatch) {
-    if (!schedulerCallbackAllowed(ctx)) {
+    if (!callbackAllowed(ctx)) {
       await ctx.answerCallbackQuery({ text: 'Not authorized.' }).catch(() => {})
       return
     }
@@ -2400,6 +2514,7 @@ void (async () => {
               { command: 'start', description: 'Welcome and setup guide' },
               { command: 'help', description: 'What this bot can do' },
               { command: 'status', description: 'Check your pairing status' },
+              { command: 'clear', description: 'Clear context in this topic' },
               { command: 'schedules', description: 'Manage scheduled tasks in this topic' },
               { command: 'restart', description: 'Fully restart the Telegram daemon' },
             ],

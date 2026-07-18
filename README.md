@@ -106,6 +106,11 @@ graceful daemon restart, unfinished requests are journaled locally, and the new
 process resumes them in the same topic sessions. Scheduled runs retain their
 stricter no-automatic-retry behavior to avoid duplicate side effects.
 
+Each completed agent reply has a **Clear** button; `/clear` opens the same
+confirmation. Clearing replaces only the current topic's CLI session, cancels
+its active and queued turns, and keeps the topic's working directory and
+scheduled tasks. The next message starts with an empty agent context.
+
 ## Photos
 
 Inbound photos are downloaded to `~/.claude/channels/telegram/inbox/` and the

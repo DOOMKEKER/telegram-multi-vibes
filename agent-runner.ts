@@ -76,6 +76,7 @@ let cfg: AgentConfig
 let SESSIONS_FILE = ''
 const sessions = new Map<string, SessionRec>()
 const queues = new Map<string, Promise<unknown>>()
+const generations = new Map<string, number>()
 const activeChildren = new Set<ChildProcess>()
 const running = new Map<string, ChildProcess>() // topic key -> current in-flight child
 const stopped = new Set<string>() // topics the user asked to stop mid-turn
@@ -104,10 +105,33 @@ export function stopTopic(chatId: string, threadId: string | undefined): boolean
 /** Forget a topic's persisted session after stopping any in-flight turn. */
 export function removeTopicSession(chatId: string, threadId: string | undefined): void {
   const key = topicKey(chatId, threadId)
+  bumpTopicGeneration(key)
   stopTopic(chatId, threadId)
   sessions.delete(key)
   queues.delete(key)
   saveSessions()
+}
+
+export type ResetTopicSessionResult = {
+  cwd: string
+  hadContext: boolean
+  stoppedActiveTurn: boolean
+}
+
+/** Start a fresh CLI context for one topic while retaining its working folder. */
+export function resetTopicSession(
+  chatId: string,
+  threadId: string | undefined,
+): ResetTopicSessionResult {
+  const key = topicKey(chatId, threadId)
+  const previous = sessions.get(key)
+  const cwd = previous?.cwd ?? cfg.cwd
+  bumpTopicGeneration(key)
+  const stoppedActiveTurn = stopTopic(chatId, threadId)
+  sessions.set(key, freshSession(cwd))
+  queues.delete(key)
+  saveSessions()
+  return { cwd, hadContext: !!previous?.started, stoppedActiveTurn }
 }
 
 /** Optional OS-level confinement (macOS): allow writes only to the agent's cwd,
@@ -141,15 +165,31 @@ export function topicKey(chatId: string, threadId: string | undefined): string {
 /** Point a topic at a working directory, starting a FRESH session there (a
  *  running Claude session can't change its cwd, so we reset the mapping). */
 export function setTopicCwd(chatId: string, threadId: string | undefined, cwd: string): void {
-  sessions.set(topicKey(chatId, threadId), {
+  const key = topicKey(chatId, threadId)
+  bumpTopicGeneration(key)
+  stopTopic(chatId, threadId)
+  sessions.set(key, freshSession(cwd))
+  queues.delete(key)
+  saveSessions()
+}
+
+function freshSession(cwd: string): SessionRec {
+  return {
     sessionId: randomUUID(),
     cwd,
     createdAt: Date.now(),
     lastActivity: Date.now(),
     started: false,
     fails: 0,
-  })
-  saveSessions()
+  }
+}
+
+function topicGeneration(key: string): number {
+  return generations.get(key) ?? 0
+}
+
+function bumpTopicGeneration(key: string): void {
+  generations.set(key, topicGeneration(key) + 1)
 }
 
 /** The topic's current working directory, or the configured default if unset. */
@@ -203,8 +243,12 @@ export function runAgentTurn(
   opts?: AgentTurnOpts,
 ): Promise<string> {
   const key = topicKey(chatId, threadId)
+  const generation = topicGeneration(key)
   const prev = queues.get(key) ?? Promise.resolve()
-  const next = prev.catch(() => {}).then(() => doTurn(key, prompt, opts))
+  const next = prev.catch(() => {}).then(() => {
+    if (topicGeneration(key) !== generation) return '⏹ Остановлено.'
+    return doTurn(key, prompt, generation, opts)
+  })
   // Keep the chain alive even if this turn rejects, so the next message still runs.
   queues.set(key, next.catch(() => {}))
   return next
@@ -213,6 +257,7 @@ export function runAgentTurn(
 async function doTurn(
   key: string,
   prompt: string,
+  generation: number,
   opts?: AgentTurnOpts,
 ): Promise<string> {
   let rec = sessions.get(key)
@@ -292,10 +337,17 @@ async function doTurn(
 
   running.delete(key)
 
+  // /clear or /cd replaced this topic while the child was in flight. Never let
+  // the old turn update or leak into the newly-created context.
+  if (topicGeneration(key) !== generation) {
+    stopped.delete(key)
+    return '⏹ Остановлено.'
+  }
+
   // User pressed ⏹ Stop — end cleanly, not as a failure.
   if (stopped.has(key)) {
     stopped.delete(key)
-    if (!rec.started) sessions.delete(key) // killed a fresh session → start clean next time
+    if (!rec.started && sessions.get(key) === rec) sessions.delete(key)
     saveSessions()
     return '⏹ Остановлено.'
   }
