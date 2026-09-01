@@ -4,6 +4,10 @@ Connect a Telegram bot to your Claude Code with an MCP server. Forked from [`cla
 
 The MCP server logs into Telegram as a bot and provides tools to Claude to reply, react, or edit messages. When you message the bot, the server forwards the message to your Claude Code session.
 
+Inbound Telegram rich text is entity-aware: hidden `text_link` and `text_mention`
+entities are reconstructed as inline Markdown links before the message reaches the
+agent, so forwarded posts keep their original URLs.
+
 This fork adds **topic awareness** end-to-end. Two flavours of topics work the same way in code:
 
 1. **Threaded Mode in DMs (Bot API 9.4+, recommended for personal use).** Toggle it on in @BotFather's mini-app: open BotFather's profile, tap **Open App**, pick your bot, **Bot Settings → Threaded Mode**. Once on, your DM with the bot becomes a forum — you can create topics inside the chat, and each topic carries its own `message_thread_id`. Messages arrive with `thread_id` in the `<channel>` meta and replies thread back automatically. No supergroup needed.

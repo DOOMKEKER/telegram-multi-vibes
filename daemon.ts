@@ -69,6 +69,7 @@ import {
   type ScheduleControl,
 } from './scheduler-control'
 import { TurnRecoveryStore, type RecoverableTurn } from './turn-recovery'
+import { restoreTelegramLinks, type TelegramEntityLike } from './telegram-text'
 const execFileP = promisify(execFile)
 
 // ---- Paths & env -----------------------------------------------------------
@@ -1881,6 +1882,9 @@ async function handleInbound(
   const msgId = ctx.message?.message_id
   const threadId = ctx.message?.message_thread_id
   const mediaGroupId = getMediaGroupId(ctx)
+  const telegramEntities = (
+    ctx.message?.entities ?? ctx.message?.caption_entities ?? []
+  ) as TelegramEntityLike[]
 
   // Permission-reply intercept: "yes xxxxx" / "no xxxxx" → resolve and route
   // back to the originating client.
@@ -1925,12 +1929,14 @@ async function handleInbound(
   // Runs before the multi-session branch so the agent gets the transcript, not
   // the "(voice message)" placeholder. Echoes 🎤«…» so the user sees what was
   // recognized. Falls back to placeholder + attachment if transcription is off.
-  let content = text
+  let content = restoreTelegramLinks(text, telegramEntities)
+  let commandContent = text
   let attach = attachment
   if (transcribe) {
     const t = await transcribe()
     if (t) {
       content = t
+      commandContent = t
       attach = undefined
       const echoTid = effectiveSendThreadId(threadId)
       // Await so the 🎤 echo lands BEFORE the agent's reply/placeholder.
@@ -1954,7 +1960,7 @@ async function handleInbound(
     if (!humanBound) {
       // Per-topic working directory: /cd <path> binds this topic to a folder
       // (starts a fresh session there); /pwd shows it.
-      const cd = content.match(/^\/cd\s+(.+)$/)
+      const cd = commandContent.match(/^\/cd\s+(.+)$/)
       if (cd) {
         let dir = cd[1].trim()
         if (dir === '~' || dir.startsWith('~/')) dir = join(homedir(), dir.slice(1))
@@ -1968,7 +1974,7 @@ async function handleInbound(
         }
         return
       }
-      if (/^\/pwd\s*$/.test(content)) {
+      if (/^\/pwd\s*$/.test(commandContent)) {
         void sendAgentReply(chat_id, threadId, `📂 ${getTopicCwd(chat_id, tkey)}`, msgId)
         return
       }
