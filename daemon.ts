@@ -152,6 +152,10 @@ function envMs(name: string, fallback: number): number {
 }
 const AGENT_BATCH_MS = envMs('TELEGRAM_AGENT_BATCH_MS', 1500)
 const AGENT_FILE_BATCH_MS = envMs('TELEGRAM_AGENT_FILE_BATCH_MS', 6000)
+// launchd may start the daemon before macOS networking is fully ready. Bound
+// each getMe attempt so a fetch that never settles cannot leave a live but
+// unusable daemon stuck before polling forever.
+const BOT_INIT_TIMEOUT_MS = Math.max(1_000, envMs('TELEGRAM_BOT_INIT_TIMEOUT_MS', 15_000))
 const AGENT_INBOX_DIR = process.env.TELEGRAM_AGENT_INBOX_DIR
 const AGENT_AUTO_TITLE = process.env.TELEGRAM_AGENT_AUTO_TITLE !== '0'
 const AGENT_AUTO_TITLE_MAX = Math.max(16, Math.min(Number(process.env.TELEGRAM_AGENT_AUTO_TITLE_MAX) || 64, 128))
@@ -2470,21 +2474,38 @@ try {
 // ---- Polling loop ----------------------------------------------------------
 
 void (async () => {
-  try {
-    process.stderr.write('telegram daemon: initializing bot\n')
-    await bot.init()
-    botUsername = bot.botInfo.username
-    process.stderr.write(`telegram daemon: initialized @${botUsername}\n`)
-    if (MULTI_SESSION) {
-      void resumeInterruptedTurns().catch(error => {
-        process.stderr.write(`telegram daemon: turn recovery startup failed: ${error}\n`)
-      })
+  for (let attempt = 1; !bot.isInited(); attempt++) {
+    const abort = new AbortController()
+    const timeout = setTimeout(() => abort.abort(), BOT_INIT_TIMEOUT_MS)
+    try {
+      process.stderr.write(`telegram daemon: initializing bot attempt ${attempt}\n`)
+      await bot.init(abort.signal)
+    } catch (err) {
+      if (shuttingDown) return
+      if (!abort.signal.aborted) {
+        process.stderr.write(`telegram daemon: bot init failed: ${err}\n`)
+        shutdown(1)
+      }
+      const delay = Math.min(1_000 * attempt, 15_000)
+      process.stderr.write(
+        `telegram daemon: bot init timed out after ${BOT_INIT_TIMEOUT_MS}ms, ` +
+        `retrying in ${delay / 1_000}s\n`,
+      )
+      await new Promise(resolve => setTimeout(resolve, delay))
+    } finally {
+      clearTimeout(timeout)
     }
-    scheduler?.start()
-  } catch (err) {
-    process.stderr.write(`telegram daemon: bot init failed: ${err}\n`)
-    shutdown(1)
   }
+
+  botUsername = bot.botInfo.username
+  process.stderr.write(`telegram daemon: initialized @${botUsername}\n`)
+  if (MULTI_SESSION) {
+    void resumeInterruptedTurns().catch(error => {
+      process.stderr.write(`telegram daemon: turn recovery startup failed: ${error}\n`)
+    })
+  }
+  scheduler?.start()
+
   for (let attempt = 1; ; attempt++) {
     try {
       process.stderr.write(`telegram daemon: starting polling attempt ${attempt}\n`)
