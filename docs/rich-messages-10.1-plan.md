@@ -113,7 +113,7 @@
 
 Объём упал: конвертер не нужен. Реальная работа:
 - **Шаг A (маленький).** В `sendAgentReply` + финал `streamAgentReply`: `(bot.api.raw as any).sendRichMessage({chat_id, message_thread_id, rich_message:{markdown:text}})`, try/catch → fallback на текущий MarkdownV2/plain. Снимает чанки (cap 32k), даёт нативные таблицы/код/заголовки.
-- **Шаг B (стриминг, только приват).** Если `chatType==='private'`: `⌛`+editMessageText → `sendRichMessageDraft({draft_id, rich_message:{html: '<tg-thinking>…</tg-thinking>' + ответ}})` throttled; thinking-дельты из runner'а → в `<tg-thinking>`; финал → `sendRichMessage`. Супергруппы — без драфта.
+- **Шаг B (стриминг, только приват, opt-in).** Если `AGENT_RICH_DRAFT=1` и `chatType==='private'`: `⌛`+editMessageText → `sendRichMessageDraft({draft_id, rich_message:{html: '<tg-thinking>…</tg-thinking>' + ответ}})` throttled; thinking-дельты из runner'а → в `<tg-thinking>`. По умолчанию draft выключен: это временное 30-секундное превью, из-за которого live-log может выглядеть как исчезающее сообщение.
 - **Шаг C.** MCP `server.ts`: `format:'rich'`.
 - **Шаг D.** Флаг `AGENT_RICH=1`, обкатка, fallback для старых клиентов.
 
@@ -129,17 +129,17 @@
 Правки в `daemon.ts`:
 - Добавлен флаг `const AGENT_RICH = process.env.AGENT_RICH === '1'` + хелпер `sendRich()` (вызывает `sendRichMessage` через `bot.api.raw`, markdown как есть, try/catch → false).
 - `sendAgentReply()`: `if (await sendRich(...)) return` первой попыткой, иначе старый MarkdownV2/plain путь.
-- `streamAgentReply()` финал: `sendRich(...)` → при успехе удаляет `⌛`-плейсхолдер и выходит; иначе старый путь.
+- `streamAgentReply()` финал: старый вариант `sendRich(...)` удалял `⌛`-плейсхолдер; текущая рабочая правка редактирует тот же live-placeholder через `editMessageText(rich_message)`, чтобы сообщение не пропадало.
 - Проверка: `bun build ./daemon.ts` → 195 модулей, exit 0. Демон НЕ перезапускался, отправок НЕ было.
 
 **Чтобы попробовать вживую** (требует твоего участия): выставить `AGENT_RICH=1` в env демона → рестарт → отправить сообщение с таблицей/кодом/заголовком и посмотреть рендер + поведение fallback. Откат — убрать флаг (правка инертна при OFF).
 
 ### ✅ Шаг B — сделано (код-комплит за флагом, 2026-06-12)
 Правки в `streamAgentReply()` (всё под тем же `AGENT_RICH`):
-- `useDraft = AGENT_RICH && !chat_id.startsWith('-')` — драфт только в приватных чатах (метод берёт числовой private chat_id; id супергрупп отрицательные).
+- `useDraft = AGENT_RICH && AGENT_RICH_DRAFT && !chat_id.startsWith('-')` — драфт только явно включённым флагом и только в приватных чатах (метод берёт числовой private chat_id; id супергрупп отрицательные).
 - `nextDraftId()` — монотонный non-zero id, стабильный в рамках одного стрим-хода (Telegram анимирует апдейты).
 - `flush()`: при `useDraft` шлёт `sendRichMessageDraft`. Пока есть только активность без текста → нативный `<tg-thinking>`; как пошёл текст → `markdown`. Кривой частичный markdown в середине стрима → `.catch` откатывается на plain-edit `⌛`-плейсхолдера, живой вид не застывает.
-- `⌛`-плейсхолдер + кнопка Стоп остаются (управление + fallback). Финальная фиксация — `sendRich()` из Шага A (он же удаляет плейсхолдер).
+- `⌛`-плейсхолдер + кнопка Стоп остаются (управление + fallback). Финальная фиксация должна редактировать этот же placeholder, а не удалять его.
 - Проверка: `bun build` → 195 модулей, exit 0. Рестарта/отправок не было.
 
 **Открытые UX-вопросы (решать на живом тесте):**
@@ -156,7 +156,7 @@
 
 ### 🟡 Шаг D — раскатка (частично; требует тебя)
 
-**Живой тест 2026-06-12:** standalone `sendRichMessage` (через токен, chat 426335838/thread 532252) →
+**Живой тест 2026-06-12:** standalone `sendRichMessage` (через токен, test chat/thread) →
 - ✅ **Метод работает на боевом Bot API** — сообщение отправилось (не 404).
 - ❌ Клиент пользователя (Telegram **Desktop**) слишком старый → показал стандартную заглушку Telegram *«This message is not supported by your version… please update»*. НЕ контент, НЕ сырой markdown.
 
