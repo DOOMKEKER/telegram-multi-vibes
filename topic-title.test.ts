@@ -24,7 +24,7 @@ describe('topic title inference', () => {
   })
 
   test('uses a project folder for /cd', () => {
-    expect(inferFallbackTopicTitle(['/cd /Users/mecha/dev/telegram-multi-vibes/']))
+    expect(inferFallbackTopicTitle(['/cd /Users/you/dev/telegram-multi-vibes/']))
       .toBe('📁 telegram-multi-vibes')
   })
 

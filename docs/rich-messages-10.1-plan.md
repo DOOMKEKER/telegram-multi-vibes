@@ -156,7 +156,7 @@
 
 ### 🟡 Шаг D — раскатка (частично; требует тебя)
 
-**Живой тест 2026-06-12:** standalone `sendRichMessage` (через токен, chat 426335838/thread 532252) →
+**Живой тест 2026-06-12:** standalone `sendRichMessage` (через токен, test chat/thread) →
 - ✅ **Метод работает на боевом Bot API** — сообщение отправилось (не 404).
 - ❌ Клиент пользователя (Telegram **Desktop**) слишком старый → показал стандартную заглушку Telegram *«This message is not supported by your version… please update»*. НЕ контент, НЕ сырой markdown.
 
